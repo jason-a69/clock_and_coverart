@@ -50,6 +50,14 @@ static PicoGraphics_PenRGB888 graphics(96, 48, nullptr);
   #endif
 #endif
 
+#ifndef WEATHER_UNIT
+  #ifdef SECRET_WEATHER_UNIT
+    #define WEATHER_UNIT SECRET_WEATHER_UNIT
+  #else
+    #define WEATHER_UNIT ""
+  #endif
+#endif
+
 #ifndef BED_TIME
   #ifdef SECRET_BED_TIME
     #define BED_TIME SECRET_BED_TIME
@@ -67,7 +75,6 @@ static PicoGraphics_PenRGB888 graphics(96, 48, nullptr);
 #endif
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
-
 auto_init_mutex(aon_timer_mutex);
 static bool aon_timer_is_initialised = false;
 
@@ -85,7 +92,6 @@ static uint8_t *current_image_buf = current_image_buf_arr.data();
 static size_t  recv_len = 0;
 static bool    image_ready = false;
 static bool    is_all_zero = true;
-
 // ============================================================================
 // WEATHER DATA & HTTP CLIENT (Open-Meteo API over port 80)
 // ============================================================================
@@ -114,6 +120,9 @@ struct DailyWeatherSlot {
 };
 
 static std::array<DailyWeatherSlot, 4> forecast_4d = {{}};
+static std::array<char, 8> sunrise_str = {"--:--"};
+static std::array<char, 8> sunset_str = {"--:--"};
+static bool sun_times_valid = false;
 
 static bool weather_valid = false;
 static bool daily_weather_valid = false;
@@ -122,9 +131,9 @@ static bool snoopy_bedtime_active = false;
 static int last_snoopy_day = -1;
 static bool weather_just_updated = false;
 static bool weather_fetch_in_progress = false;
-static std::array<char, 4096> http_rx_buf;
+static uint32_t weather_fetch_start_ms = 0;
+static std::array<char, 8192> http_rx_buf;
 static size_t http_rx_len = 0;
-
 struct TCP_SERVER_T {
     struct tcp_pcb *server_pcb;
     struct tcp_pcb *client_pcb;
@@ -299,6 +308,27 @@ static void parse_open_meteo_json(const char *json) {
         const char *d_code = find_json_array(daily, "\"weather_code\"");
         if (!d_code) d_code = find_json_array(daily, "\"weathercode\"");
 
+        const char *d_rise = find_json_array(daily, "\"sunrise\"");
+        const char *d_set  = find_json_array(daily, "\"sunset\"");
+        if (d_rise && d_set) {
+            const char *rq1 = strchr(d_rise, '"');
+            const char *rt  = rq1 ? strchr(rq1, 'T') : nullptr;
+            const char *rq2 = rt ? strchr(rt + 1, '"') : nullptr;
+
+            const char *sq1 = strchr(d_set, '"');
+            const char *st  = sq1 ? strchr(sq1, 'T') : nullptr;
+            const char *sq2 = st ? strchr(st + 1, '"') : nullptr;
+
+            if (rt && rq2 && (rq2 - (rt + 1)) >= 5 &&
+                st && sq2 && (sq2 - (st + 1)) >= 5) {
+                memcpy(sunrise_str.data(), rt + 1, 5);
+                sunrise_str.at(5) = '\0';
+                memcpy(sunset_str.data(), st + 1, 5);
+                sunset_str.at(5) = '\0';
+                sun_times_valid = true;
+            }
+        }
+
         if (d_time && d_tmax && d_tmin && d_prob && d_code) {
             std::array<int, 5> d_years = {};
             std::array<int, 5> d_months = {};
@@ -402,7 +432,8 @@ static void parse_open_meteo_json(const char *json) {
 
     weather_valid = true;
     weather_just_updated = true;
-    printf("Weather updated (%d hrs, daily=%d)\n", count, daily_weather_valid ? 1 : 0);
+    printf("Weather updated (%d hrs, daily=%d, sun=%s/%s)\n",
+           count, daily_weather_valid ? 1 : 0, sunrise_str.data(), sunset_str.data());
 }
 static err_t weather_http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err) {
     if (!p) {
@@ -421,7 +452,9 @@ static err_t weather_http_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, 
                 printf("Weather HTTP body missing '{': %.120s\n", body);
             }
         }
-        tcp_close(tpcb);
+        if (tcp_close(tpcb) != ERR_OK) {
+            tcp_abort(tpcb);
+        }
         weather_fetch_in_progress = false;
         return ERR_OK;
     }
@@ -461,7 +494,6 @@ static bool has_weather_location() {
     clean_coord_str(STR(WEATHER_LON), lon_clean.data(), lon_clean.size());
     return (lat_clean.at(0) != '\0' && lon_clean.at(0) != '\0');
 }
-
 static bool parse_bed_time(int &out_hour, int &out_min) {
     std::array<char, 16> raw_clean;
     clean_coord_str(STR(BED_TIME), raw_clean.data(), raw_clean.size());
@@ -488,6 +520,17 @@ static bool is_cartoons_enabled() {
     return (raw_clean.at(0) == 'Y' || raw_clean.at(0) == 'y');
 }
 
+static bool is_fahrenheit_unit() {
+    std::array<char, 16> raw_clean;
+    clean_coord_str(STR(WEATHER_UNIT), raw_clean.data(), raw_clean.size());
+    return (raw_clean.at(0) == 'F' || raw_clean.at(0) == 'f');
+}
+
+static int format_temp(int temp_c, bool to_fahrenheit) {
+    if (!to_fahrenheit) return temp_c;
+    return (int)roundf((temp_c * 9.0f / 5.0f) + 32.0f);
+}
+
 static err_t weather_http_connected(void *arg, struct tcp_pcb *tpcb, err_t err) {
     if (err != ERR_OK) {
         weather_fetch_in_progress = false;
@@ -503,7 +546,7 @@ static err_t weather_http_connected(void *arg, struct tcp_pcb *tpcb, err_t err) 
     snprintf(req.data(), req.size(),
              "GET /v1/forecast?latitude=%s&longitude=%s"
              "&hourly=temperature_2m,precipitation_probability,weather_code"
-             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset"
              "&forecast_hours=12&forecast_days=5&timezone=auto HTTP/1.0\r\n"
              "Host: api." "open-meteo.com\r\n"
              "User-Agent: PicoW-WeatherClock/1.0\r\n"
@@ -517,7 +560,6 @@ static err_t weather_http_connected(void *arg, struct tcp_pcb *tpcb, err_t err) 
     tcp_output(tpcb);
     return ERR_OK;
 }
-
 static void weather_dns_cb(const char *name, const ip_addr_t *ipaddr, void *arg) {
     if (!ipaddr) {
         printf("DNS failed for %s\n", name);
@@ -544,8 +586,12 @@ void fetch_weather() {
     if (!has_weather_location()) {
         return;
     }
-    if (weather_fetch_in_progress) return;
+    uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+    if (weather_fetch_in_progress && (now_ms - weather_fetch_start_ms < 15000)) {
+        return;
+    }
     weather_fetch_in_progress = true;
+    weather_fetch_start_ms = now_ms;
 
     ip_addr_t target_ip;
     cyw43_arch_lwip_begin();
@@ -581,7 +627,6 @@ void pico_set_led(bool led_on)
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led_on);
 #endif
 }
-
 int led_init(void)
 {
     int rc = pico_led_init();
@@ -641,7 +686,6 @@ void sntp_get_system_time_us(uint32_t *sec_ptr, uint32_t * us_ptr) {
     *sec_ptr = sys_ts.tv_sec;
     *us_ptr = sys_ts.tv_nsec / 1000;
 }
-
 // ============================================================================
 // TCP SERVER FOR ROON COVER ART
 // ============================================================================
@@ -729,7 +773,6 @@ static bool tcp_server_open() {
     tcp_accept(server, tcp_server_accept);
     return true;
 }
-
 void connect_wifi()
 {
     uint32_t connection_timeout_ms = 30000;
@@ -739,17 +782,24 @@ void connect_wifi()
     int status = cyw43_arch_wifi_connect_timeout_ms(WIFI_SSID, WIFI_PASSWORD, CYW43_AUTH_WPA2_AES_PSK, connection_timeout_ms);
     if (status != 0) {
         printf("Wifi error in connecting is %d\n", status);
+        return;
     }
 
-    ip4_addr_t ip, netmask, gw;
+    ip4_addr_t ip, netmask, gw, dns_fallback;
     if (!ip4addr_aton(STATIC_IP, &ip) ||
         !ip4addr_aton(NETMASK, &netmask) ||
         !ip4addr_aton(GATEWAY, &gw)) {
         printf("Invalid IP configuration in cmake.secret\n");
+        return;
     }
+    ip4addr_aton("1.1.1.1", &dns_fallback);
 
     cyw43_arch_lwip_begin();
+    dhcp_stop(netif_default);
     netif_set_addr(netif_default, &ip, &netmask, &gw);
+    netif_set_up(netif_default);
+    dns_setserver(0, &gw);
+    dns_setserver(1, &dns_fallback);
     cyw43_arch_lwip_end();
 
     printf("Connected with static IP: %s\n", ip4addr_ntoa(netif_ip4_addr(netif_default)));
@@ -798,6 +848,16 @@ private:
     int second = 0;
     int previous_second = second;
 
+
+        // Clock Color Palette:
+    // - hour_hand:          #1BB1E7 (Bright Sky Blue)
+    // - minute_hand:        #11819D (Deep Teal / Cerulean)
+    // - second_hand:        #F3D459 (Warm Golden Yellow)
+    // - second_shadow_hand: #7A6203 (Dark Olive / Mustard Gold)
+    // - shadow_hand:        #FFFFFF (Pure White)
+    // - main_ticks:         #FFFFFF (Pure White)
+    // - clock_digits:       #7A263A (Deep Burgundy / Claret)
+    
     constexpr static uint32_t hour_hand = 0x1bb1e7;
     constexpr static int32_t minute_hand = 0x11819d;
     constexpr static uint32_t second_hand = 0xF3D459;
@@ -824,9 +884,8 @@ private:
         hash ^= hash >> 15;
         return hash;
     }
-
-    void draw_tiny_char(int x, int y, char ch, uint32_t color) {
-        static const std::array<std::array<uint8_t, 3>, 34> glyphs = {{
+    void draw_tiny_char(int x, int y, char ch, uint32_t color, int min_x = (PANEL_W / 2), int max_x = PANEL_W) {
+        static const std::array<std::array<uint8_t, 3>, 35> glyphs = {{
             {{0x1F, 0x11, 0x1F}}, // 0
             {{0x00, 0x1F, 0x00}}, // 1
             {{0x1D, 0x15, 0x17}}, // 2
@@ -861,6 +920,7 @@ private:
             {{0x00, 0x1D, 0x00}}, // 31: i
             {{0x18, 0x14, 0x1C}}, // 32: a
             {{0x04, 0x1F, 0x14}}, // 33: t
+            {{0x00, 0x0A, 0x00}}, // 34: :
         }};
 
         int idx = -1;
@@ -889,6 +949,7 @@ private:
         else if (ch == 'i') idx = 31;
         else if (ch == 'a') idx = 32;
         else if (ch == 't') idx = 33;
+        else if (ch == ':') idx = 34;
         if (idx < 0) return;
 
         this->set_pen(color);
@@ -898,7 +959,7 @@ private:
                 if (bits & (1 << row)) {
                     int px = x + col;
                     int py = y + row;
-                    if (px >= (PANEL_W / 2) && px < PANEL_W && py >= 0 && py < PANEL_H) {
+                    if (px >= min_x && px < max_x && py >= 0 && py < PANEL_H) {
                         this->set_pixel(Point(px, py));
                     }
                 }
@@ -906,300 +967,209 @@ private:
         }
     }
 
-    void draw_tiny_str(int x, int y, const char *str, uint32_t color) {
+    void draw_tiny_str(int x, int y, const char *str, uint32_t color, int min_x = (PANEL_W / 2), int max_x = PANEL_W) {
         while (*str) {
-            draw_tiny_char(x, y, *str, color);
+            draw_tiny_char(x, y, *str, color, min_x, max_x);
             x += 4;
             str++;
         }
     }
     void draw_character(int char_id, int px_left, int py_top, int step_frame, bool waving) {
-        static constexpr std::array<const char*, 672> sprites = {{
+        static constexpr std::array<const char*, 512> sprites = {{
             // 0: Pikachu (Pull)
-            "....K.....K..", "....KY...YK..", "....YY...YY..", ".BB..YYYYYYY.",
-            "BB..YYYYKYYKY", "BB..YYYYYYYRY", ".BB.YYYYYYYY.", "..BBYYYYYYY..",
-            "...YYYYYYYYY.", "..YYYYYYYYY..", "..YYYYYYYY...", "...YYYYYYY...",
-            "...YY...YY...", "..KK.....KK..",
+            "..K..........K..", "..KK........KK..", "..YYK......KYY..", "...YYY....YYY...",
+            "BB..YYYYYYYY..BB", "BB.YYKYYYYKYY.BB", ".BBYYYYYYYYYYBB.", "..BBRYYYYYYRRBB.",
+            "...YYYYYYYYYY...", "....YYYYYYYY....", "...YYYYYYYYYY...", "...YYYYYYYYYY...",
+            "....YYYYYYYY....", "....YYY..YYY....", "...KKK....KKK...", "................",
             // 0: Pikachu (Wave)
-            "..K.......K..", "..KY.....YK..", "..YY.....YY..", "...YYYYYYY...",
-            "..YYKYYYKYY..", "..YRYYYYYRY..", "...YYYYYYY.YY", "..YYYYYYYYYY.",
-            ".YYYYYYYYYY..", "..YYYYYYYY...", "..YYYYYYYY...", "...YYYYYY....",
-            "...YY..YY....", "..KK....KK...",
+            "..K..........K..", "..KK........KK..", "..YYK......KYY..", "...YYY....YYY...",
+            "....YYYYYYYY....", "...YYKYYYYKYY...", "..YYYYYYYYYYYY..", "..RYYYYYYYYYYRYY",
+            "...YYYYYYYYYYYY.", "....YYYYYYYYYY..", "...YYYYYYYY.....", "...YYYYYYYY.....",
+            "....YYYYYYYY....", "....YYY..YYY....", "...KKK....KKK...", "................",
 
             // 1: Hello Kitty (Pull)
-            "...W.....W...", "..WWW...WMM..", "..WWWWWWMRM..", "..WWWWWWWMM..",
-            "..WKWWWKWWW..", "..WWWYWWWWW..", "..WWWWWWWWW..", "....RRRRR....",
-            "...UUUUUUU...", "..W.UUUUU.W..", "....UUUUU....", "....WW.WW....",
-            "....WW.WW....", "...WWW.WWW...",
+            "...WW......WW...", "..WWWW....WMMW..", "..WWWWW..WMRRMW.", ".WWWWWWWWWWMMMW.",
+            ".WWWWWWWWWWWWWW.", ".WWWKWWWWWWKWWW.", ".WWWWWWYYWWWWWW.", "..WWWWWWWWWWWW..",
+            ".....RRRRRR.....", "....NUUUUUUN....", "..WWUUUUUUUUWW..", "..WWUUUUUUUUWW..",
+            "....UUUUUUUU....", "....WWW..WWW....", "...WWWW..WWW....", "................",
             // 1: Hello Kitty (Wave)
-            "...W.....W...", "..WWW...WMM..", "..WWWWWWMRM..", "..WWWWWWWMM..",
-            "..WKWWWKWWW..", "..WWWYWWWWW..", "..WWWWWWWWW..", "....RRRRR.WW.",
-            "...UUUUUUWW..", "..W.UUUUU....", "....UUUUU....", "....WW.WW....",
-            "....WW.WW....", "...WWW.WWW...",
+            "...WW......WW...", "..WWWW....WMMW..", "..WWWWW..WMRRMW.", ".WWWWWWWWWWMMMW.",
+            ".WWWWWWWWWWWWWW.", ".WWWKWWWWWWKWWW.", ".WWWWWWYYWWWWWW.", "..WWWWWWWWWWWW..",
+            ".....RRRRRR..WW.", "....NUUUUUUNWWW.", "..WWUUUUUUUUWW..", "....UUUUUUUU....",
+            "....UUUUUUUU....", "....WWW..WWW....", "...WWWW..WWWW...", "................",
 
             // 2: Mickey Mouse (Pull)
-            "..KK.....KK..", ".KKKK...KKKK.", "..KK.KKK.KK..", "....KKKKK....",
-            "....KPPPK....", "....KPKPK....", ".....PPP.....", "...KKKKKKK...",
-            "..W.RRRRR.W..", "....RWWRW....", "....RRRRR....", "....KK.KK....",
-            "...YY...YY...", "..YYY...YYY..",
+            ".KKKK......KKKK.", "KKKKKK....KKKKKK", "KKKKKK....KKKKKK", ".KKKK.KKKK.KKKK.",
+            "....KKKKKKKK....", "...KKPPKKPPKK...", "...KKPKPPKPKK...", "...PPPPKKPPPP...",
+            "....PPPPPPPP....", ".....KKKKKK.....", "..WW.RRRRRR.WW..", "..WW.RWWRWR.WW..",
+            ".....RRRRRR.....", ".....KK..KK.....", "...YYYY..YYYY...", "..YYYYY..YYYYY..",
             // 2: Mickey Mouse (Wave)
-            "..KK.....KK..", ".KKKK...KKKK.", "..KK.KKK.KK..", "....KKKKK....",
-            "....KPPPK....", "....KPKPK....", ".....PPP..WW.", "...KKKKKKKWW.",
-            "..W.RRRRRK...", "....RWWRW....", "....RRRRR....", "....KK.KK....",
-            "...YY...YY...", "..YYY...YYY..",
+            ".KKKK......KKKK.", "KKKKKK....KKKKKK", "KKKKKK....KKKKKK", ".KKKK.KKKK.KKKK.",
+            "....KKKKKKKK....", "...KKPPKKPPKK...", "...KKPKPPKPKK...", "...PPPPKKPPPP...",
+            "....PPPPPPPP.WW.", ".....KKKKKK.WWW.", "..WW.RRRRRRKK...", ".....RWWRWR.....",
+            ".....RRRRRR.....", ".....KK..KK.....", "...YYYY..YYYY...", "..YYYYY..YYYYY..",
 
             // 3: Minnie Mouse (Pull)
-            "..KK.MMM.KK..", ".KKKKMRMKKKK.", "..KK.MMM.KK..", "....KKKKK....",
-            "....KPPPK....", "....KPKPK....", ".....PPP.....", "...KKKKKKK...",
-            "..W.MMMMM.W..", "...MWMWMWM...", "...MMMMMMM...", "....KK.KK....",
-            "...YY...YY...", "..YYY...YYY..",
+            ".KKKK.MMMM.KKKK.", "KKKKKMRWWMRKKKKK", "KKKKKMRWWMRKKKKK", ".KKKK.MMMM.KKKK.",
+            "....KKKKKKKK....", "...KKPPKKPPKK...", "...KKPKPPKPKK...", "...PPPPKKPPPP...",
+            "....PPPPPPPP....", ".....KKKKKK.....", "..WW.MMMMMM.WW..", "....MWMMMMWM....",
+            "...MMMMMMMMMM...", ".....KK..KK.....", "...YYYY..YYYY...", "..YYYYY..YYYYY..",
             // 3: Minnie Mouse (Wave)
-            "..KK.MMM.KK..", ".KKKKMRMKKKK.", "..KK.MMM.KK..", "....KKKKK....",
-            "....KPPPK....", "....KPKPK....", ".....PPP..WW.", "...KKKKKKKWW.",
-            "..W.MMMMMK...", "...MWMWMWM...", "...MMMMMMM...", "....KK.KK....",
-            "...YY...YY...", "..YYY...YYY..",
-
+            ".KKKK.MMMM.KKKK.", "KKKKKMRWWMRKKKKK", "KKKKKMRWWMRKKKKK", ".KKKK.MMMM.KKKK.",
+            "....KKKKKKKK....", "...KKPPKKPPKK...", "...KKPKPPKPKK...", "...PPPPKKPPPP...",
+            "....PPPPPPPP.WW.", ".....KKKKKK.WWW.", "..WW.MMMMMMKK...", "....MWMMMMWM....",
+            "...MMMMMMMMMM...", ".....KK..KK.....", "...YYYY..YYYY...", "..YYYYY..YYYYY..",
             // 4: Donald Duck (Pull)
-            "....UUUUU....", "...UUUUUUU...", "..KKKKKKKKK..", "....WWWWW....",
-            "....WKWKW....", "....WWWWOOO..", ".....WOOOO...", "....UUUUU....",
-            "...UUURUUU...", "..W.UUUUU.W..", "....WWWWW....", "....WW.WW....",
-            "....OO.OO....", "...OOO.OOO...",
+            ".....UUUUUU.....", "....UUUUUUUU....", "...NNNNNNNNNN...", "....WWWWWWWW....",
+            "...WWWKWWKWWW...", "...WWWWWWWWWW...", "....OOOOOOOO....", "...OOOOOOOOOO...",
+            ".....WWWWWW.....", "....NNNNNNNN....", "..WWNNNRRNNNWW..", "..WWNNNNNNNNWW..",
+            "....WWWWWWWW....", ".....WW..WW.....", "...OOOO..OOOO...", "..OOOOO..OOOOO..",
             // 4: Donald Duck (Wave)
-            "....UUUUU....", "...UUUUUUU...", "..KKKKKKKKK..", "....WWWWW....",
-            "....WKWKW....", ".....WOOO....", "....WOOOO.WW.", "....UUUUUWW..",
-            "...UUURUUU...", "..W.UUUUU....", "....WWWWW....", "....WW.WW....",
-            "....OO.OO....", "...OOO.OOO...",
+            ".....UUUUUU.....", "....UUUUUUUU....", "...NNNNNNNNNN...", "....WWWWWWWW....",
+            "...WWWKWWKWWW...", "...WWWWWWWWWW...", "....OOOOOOOO....", "...OOOOOOOOOOWW.",
+            ".....WWWWWW.WWW.", "....NNNNNNNNNN..", "..WWNNNRRNNN....", "....NNNNNNNN....",
+            "....WWWWWWWW....", ".....WW..WW.....", "...OOOO..OOOO...", "..OOOOO..OOOOO..",
 
             // 5: Goofy (Pull)
-            ".....EEE.....", "....EEEEE....", "...EEEEEEE...", "..KKPPPPPKK..",
-            ".KK.PKPPK.KK.", ".KK.PPPPP.KK.", ".....WWW.....", "....OOOOO....",
-            "..P.OOOOO.P..", "....UUUUU....", "....UU.UU....", "....UU.UU....",
-            "...BB...BB...", "..BBB...BBB..",
+            "......EEEE......", ".....EEEEEE.....", "....EEEEEEEE....", "...KKKKKKKKKK...",
+            "..KK.PPPPPP.KK..", ".KK..PKPPKP..KK.", ".KK.PPPPPPPP.KK.", ".KK.PPPKKPPP.KK.",
+            ".....WWWWWW.....", "....OOOOOOOO....", "..PP.OKKKKO.PP..", "..PP.OOOOOO.PP..",
+            ".....UUUUUU.....", ".....UU..UU.....", "...BBBB..BBBB...", "..BBBBB..BBBBB..",
             // 5: Goofy (Wave)
-            ".....EEE.....", "....EEEEE....", "...EEEEEEE...", "..KKPPPPPKK..",
-            ".KK.PKPPK.KK.", ".KK.PPPPP.KK.", ".....WWW..PP.", "....OOOOOPP..",
-            "..P.OOOOO....", "....UUUUU....", "....UU.UU....", "....UU.UU....",
-            "...BB...BB...", "..BBB...BBB..",
-            // 6: Pluto (Pull)
-            "....YYYYY....", "...YYYYYYY...", "..KKYYYYYKK..", ".KK.YKYYK.KK.",
-            ".KK.YYYYYKK..", ".....YYY.....", "....EEEEE....", "...YYYYYYY...",
-            "..YYYYYYYYY..", "...YYYYYYY...", "....YYYYY....", "....YY.YY....",
-            "....YY.YY....", "...YYY.YYY...",
-            // 6: Pluto (Wave)
-            "....YYYYY....", "...YYYYYYY...", "..KKYYYYYKK..", ".KK.YKYYK.KK.",
-            ".KK.YYYYYKK..", ".....YYY.....", "....EEEEE.YY.", "...YYYYYYYY..",
-            "..YYYYYYYY...", "...YYYYYY....", "....YY.YY....", "....YY.YY....",
-            "....YY.YY....", "...YYY.YYY...",
+            "......EEEE......", ".....EEEEEE.....", "....EEEEEEEE....", "...KKKKKKKKKK...",
+            "..KK.PPPPPP.KK..", ".KK..PKPPKP..KK.", ".KK.PPPPPPPP.KK.", ".KK.PPPKKPPP.KK.",
+            ".....WWWWWW..PP.", "....OOOOOOOO.PPP", "..PP.OKKKKO.PP..", ".....OOOOOO.....",
+            ".....UUUUUU.....", ".....UU..UU.....", "...BBBB..BBBB...", "..BBBBB..BBBBB..",
 
-            // 7: Winnie the Pooh (Pull)
-            "...YY...YY...", "..YYYYYYYYY..", "..YYKYYYKYY..", "..YYYYKYYYY..",
-            "...YYYYYYY...", "....RRRRR....", "...RRRRRRR...", "..YRRRRRRRY..",
-            "...RRRRRRR...", "...YYYYYYY...", "....YY.YY....", "....YY.YY....",
-            "...YY...YY...", "..YYY...YYY..",
-            // 7: Winnie the Pooh (Wave)
-            "...YY...YY...", "..YYYYYYYYY..", "..YYKYYYKYY..", "..YYYYKYYYY..",
-            "...YYYYYYY...", "....RRRRR.YY.", "...RRRRRRYY..", "..YRRRRRR....",
-            "...RRRRRRR...", "...YYYYYYY...", "....YY.YY....", "....YY.YY....",
-            "...YY...YY...", "..YYY...YYY..",
+            // 6: Winnie the Pooh (Pull)
+            "...YYY....YYY...", "..YYYYY..YYYYY..", "..YYYYYYYYYYYY..", "..YYYKYYYYKYYY..",
+            "..YYYYYYYYYYYY..", "...YYYYKKYYYY...", "....YYYYYYYY....", "....RRRRRRRR....",
+            "...RRRRRRRRRR...", "..YYRRRRRRRRYY..", "..YYRRRRRRRRYY..", "...YYYYYYYYYY...",
+            "....YYYYYYYY....", "....YYY..YYY....", "...YYYY..YYYY...", "................",
+            // 6: Winnie the Pooh (Wave)
+            "...YYY....YYY...", "..YYYYY..YYYYY..", "..YYYYYYYYYYYY..", "..YYYKYYYYKYYY..",
+            "..YYYYYYYYYYYY..", "...YYYYKKYYYY...", "....YYYYYYYY....", "....RRRRRRRR.YY.",
+            "...RRRRRRRRRYYY.", "..YYRRRRRRRRYY..", "....RRRRRRRR....", "...YYYYYYYYYY...",
+            "....YYYYYYYY....", "....YYY..YYY....", "...YYYY..YYYY...", "................",
 
-            // 8: Stitch (Pull)
-            ".CC.......CC.", "CMCC.CCC.CCMC", "CMCCCCCCCCCMP", ".CC.CCKCCKCC.",
-            "....CCCCKCC..", ".....CCCCC...", "....CCCCCCC..", "...CCCCUCCCC.",
-            "..C.CCCUCCC.C", "....CCCCCCC..", "....CC...CC..", "....CC...CC..",
-            "...CC.....CC.", "..CCC.....CCC",
-            // 8: Stitch (Wave)
-            ".CC.......CC.", "CMCC.CCC.CCMC", "CMCCCCCCCCCMP", ".CC.CCKCCKCC.",
-            "....CCCCKCC..", ".....CCCCC...", "....CCCCCC.CC", "...CCCCUCCCC.",
-            "..C.CCCUCCC..", "....CCCCCCC..", "....CC...CC..", "....CC...CC..",
-            "...CC.....CC.", "..CCC.....CCC",
+            // 7: Stitch (Pull)
+            ".CC..........CC.", "CMCC........CCMC", "CMCCC.CCCC.CCCMC", "CMCCCCCCCCCCCCMC",
+            ".CCCCCKCCKCCCCC.", "..CCCCKCCKCCCC..", "...CCCCKKCCCC...", "....CCCCCCCC....",
+            "....CCCCCCCC....", "...CCCCLLCCCC...", "..CCCCLLLLCCCC..", "..CCCCLLLLCCCC..",
+            "...CCCCCCCCCC...", "....CCC..CCC....", "...CCCC..CCCC...", "................",
+            // 7: Stitch (Wave)
+            ".CC..........CC.", "CMCC........CCMC", "CMCCC.CCCC.CCCMC", "CMCCCCCCCCCCCCMC",
+            ".CCCCCKCCKCCCCC.", "..CCCCKCCKCCCC..", "...CCCCKKCCCC...", "....CCCCCCCC.CC.",
+            "....CCCCCCCCCCC.", "...CCCCLLCCCCC..", "..CCCCLLLLCC....", "...CCCLLLLCC....",
+            "...CCCCCCCCCC...", "....CCC..CCC....", "...CCCC..CCCC...", "................",
 
-            // 9: Snoopy (Pull)
-            ".....WWWW....", "....WWWWWW...", "...KKWWWWWK..", "..KKKWWWWWW..",
-            "..KKKWWWWWW..", "...KK.WWWW...", ".....RRRRR...", "....WWWWWWW..",
-            "...WWWWWWWWW.", "...WWWWWWWWW.", "....WWWWWWW..", "....WW...WW..",
-            "...WW.....WW.", "..KKK.....KKK",
-            // 9: Snoopy (Wave)
-            "....WWWW.....", "...WWWWWW....", "..KKWWWWWK...", ".KKKWWWWWW...",
-            ".KKKWWWWWW...", "..KK.WWWW....", "....RRRRR.WW.", "...WWWWWWWW..",
-            "..WWWWWWWW...", "...WWWWWW....", "....WW.WW....", "....WW.WW....",
-            "...WW...WW...", "..KKK...KKK..",
+            // 8: Snoopy (Pull)
+            ".....WWWWWW.....", "....WWWWWWWW....", "...WWWWWWKWWW...", "..KKWWWWWWWWWWKK",
+            ".KKKKWWWWWWWWWWK", ".KKKK.WWWWWWWWWW", ".KKKK..WWWWWWWW.", "..KK....WWWWWW..",
+            "........RRRRRR..", "......WWWWWWWW..", "....WW.WWWWWWWW.", "....WW.WWWWWWWW.",
+            "......WWWWWWWW..", "......WWW..WWW..", ".....WWWW..WWWW.", "................",
+            // 8: Snoopy (Wave)
+            ".....WWWWWW.....", "....WWWWWWWW....", "...WWWWWWKWWW...", "..KKWWWWWWWWWWKK",
+            ".KKKKWWWWWWWWWWK", ".KKKK.WWWWWWWWWW", ".KKKK..WWWWWWWW.", "..KK....WWWWWW..",
+            "........RRRRRRWW", "......WWWWWWWWWW", "....WW.WWWWWWWW.", ".......WWWWWWWW.",
+            "......WWWWWWWW..", "......WWW..WWW..", ".....WWWW..WWWW.", "................",
 
-            // 10: Charlie Brown (Pull)
-            "....PPPPP....", "...PPPPPPP...", "...PPKPPKP...", "...PPPPPPP...",
-            "....PPKPP....", ".....PPP.....", "....YYYYY....", "...YYYYYYY...",
-            "..P.YKYKY.P..", "....YYYYY....", "....KKKKK....", "....PP.PP....",
-            "...BB...BB...", "..BBB...BBB..",
-            // 10: Charlie Brown (Wave)
-            "....PPPPP....", "...PPPPPPP...", "...PPKPPKP...", "...PPPPPPP...",
-            "....PPKPP....", ".....PPP..PP.", "....YYYYYPP..", "...YYYYYYY...",
-            "..P.YKYKY....", "....YYYYY....", "....KKKKK....", "....PP.PP....",
-            "...BB...BB...", "..BBB...BBB..",
+            // 9: Charlie Brown (Pull)
+            ".......KK.......", ".....PPPPPP.....", "....PPPPPPPP....", "...PPPPPPPPPP...",
+            "...PPPKPPKPPP...", "...PPPPPPPPPP...", "....PPPPPPPP....", ".....PPPPPP.....",
+            "....YYYYYYYY....", "...YYYYYYYYYY...", "..PPYKYKYKYKPP..", "..PPYYYYYYYYPP..",
+            "....KKKKKKKK....", ".....PP..PP.....", "...BBBB..BBBB...", "..BBBBB..BBBBB..",
+            // 9: Charlie Brown (Wave)
+            ".......KK.......", ".....PPPPPP.....", "....PPPPPPPP....", "...PPPPPPPPPP...",
+            "...PPPKPPKPPP...", "...PPPPPPPPPP...", "....PPPPPPPP....", ".....PPPPPP..PP.",
+            "....YYYYYYYYPPP.", "...YYYYYYYYYPP..", "..PPYKYKYKYK....", "....YYYYYYYY....",
+            "....KKKKKKKK....", ".....PP..PP.....", "...BBBB..BBBB...", "..BBBBB..BBBBB..",
 
-            // 11: Woodstock (Pull)
-            "...Y.Y.Y.....", "....YYYYY....", "...YYYYYY....", "....YYKYYO...",
-            ".....YYOOO...", "......YYY....", ".....YYYYY...", "....YYYYYYY..",
-            "...Y.YYYYY.Y.", ".....YYYYY...", "......YYY....", ".....O...O...",
-            "....OO...OO..", "...OOO...OOO.",
-            // 11: Woodstock (Wave)
-            "...Y.Y.Y.....", "....YYYYY....", "...YYYYYY....", "....YYKYYO...",
-            ".....YYOOO...", "......YYY..YY", ".....YYYYYYY.", "....YYYYYY...",
-            "...Y.YYYYY...", ".....YYYYY...", "......YYY....", ".....O...O...",
-            "....OO...OO..", "...OOO...OOO.",
-            // 12: Asterix (Pull)
-            ".WW.......WW.", "WWWW.GGG.WWWW", ".WW.GGGGG.WW.", "....PPPPP....",
-            "....PKPPK....", "....PPYYYP...", ".....YYYY....", "....KKKKK....",
-            "...KKKKKKK...", "..P.KYYYK.P..", "....RRRRR....", "....RR.RR....",
-            "...BB...BB...", "..BBB...BBB..",
-            // 12: Asterix (Wave)
-            ".WW.......WW.", "WWWW.GGG.WWWW", ".WW.GGGGG.WW.", "....PPPPP....",
-            "....PKPPK....", "....PYYYP....", ".....YYYY.PP.", "....KKKKKPP..",
-            "...KKKKKKK...", "..P.KYYYK....", "....RRRRR....", "....RR.RR....",
-            "...BB...BB...", "..BBB...BBB..",
+            // 10: Asterix (Pull)
+            ".WW..........WW.", "WWWW..GGGG..WWWW", "WWWW.GGGGGG.WWWW", ".WW.GGGGGGGG.WW.",
+            "....PPPPPPPP....", "....PKPPPPKP....", "...YYPPPPPPYY...", "..YYYYYYYYYYYY..",
+            "...YYYY..YYYY...", "....KKKKKKKK....", "..PPKKKKKKKKPP..", "..PPKYYYYYYKPP..",
+            "....RRRRRRRR....", ".....RR..RR.....", "...BBBB..BBBB...", "..BBBBB..BBBBB..",
+            // 10: Asterix (Wave)
+            ".WW..........WW.", "WWWW..GGGG..WWWW", "WWWW.GGGGGG.WWWW", ".WW.GGGGGGGG.WW.",
+            "....PPPPPPPP....", "....PKPPPPKP....", "...YYPPPPPPYY...", "..YYYYYYYYYYYY..",
+            "...YYYY..YYYYPP.", "....KKKKKKKKPPP.", "..PPKKKKKKKKPP..", "....KYYYYYYK....",
+            "....RRRRRRRR....", ".....RR..RR.....", "...BBBB..BBBB...", "..BBBBB..BBBBB..",
 
-            // 13: Obelix (Pull)
-            ".W.........W.", "WW..GGGGG..WW", ".R.GGGGGGG.R.", "RR..PPPPP..RR",
-            "RR..PKPPK..RR", "R...PPRRP...R", "....PPPPPP...", "..PPPPPPPPPP.",
-            ".PPPPPPPPPPPP", "P.WWWWWWWWWWP", "..UUUUUUUUUU.", "..WWWW..WWWW.",
-            "..UUUU..UUUU.", ".BBBB....BBBB",
-            // 13: Obelix (Wave)
-            ".W.........W.", "WW..GGGGG..WW", ".R.GGGGGGG.R.", "RR..PPPPP..RR",
-            "RR..PKPPK..RR", "R...PPRRP...R", "....PPPPPP.PP", "..PPPPPPPPPP.",
-            ".PPPPPPPPPP..", "P.WWWWWWWW...", "..UUUUUUUU...", "..WWWW..WWWW.",
-            "..UUUU..UUUU.", ".BBBB....BBBB",
+            // 11: Bugs Bunny (Pull)
+            ".....GG..GG.....", ".....GP..GP.....", ".....GP..GP.....", ".....GG..GG.....",
+            "....GGGGGGGG....", "...GGWKGGWKGG...", "...GGWWKKWWGG...", "..WWWWWWWWWWWW..",
+            "...WWWWWWWWW....", ".....GGGGGG.....", "..WW.GGWWGG.WW..", "..WW.GGWWGG.WW..",
+            ".....GGGGGG.....", ".....GG..GG.....", "...WWWW..WWWW...", "..WWWWW..WWWWW..",
+            // 11: Bugs Bunny (Wave)
+            ".....GG..GG.....", ".....GP..GP.....", ".....GP..GP.....", ".....GG..GG.....",
+            "....GGGGGGGG....", "...GGWKGGWKGG...", "...GGWWKKWWGG...", "..WWWWWWWWWWWW..",
+            "...WWWWWWWWW.WW.", ".....GGGGGG.WWW.", "..WW.GGWWGG.WW..", ".....GGWWGG.....",
+            ".....GGGGGG.....", ".....GG..GG.....", "...WWWW..WWWW...", "..WWWWW..WWWWW..",
+            // 12: SpongeBob SquarePants (Pull)
+            "...YYYYYYYYYY...", "...YEYYYYYYEY...", "...YWKYYYYWKY...", "...YWKYYYYWKY...",
+            "...YYYYYYYYYY...", "...YYRRRRRRYY...", "...YYYYYYYYYY...", "...YEYYYYYYEY...",
+            "..YYYYYYYYYYYY..", "..YYWWWWWWWWYY..", "..YYWWWRRWWWYY..", "...BBBBBBBBBB...",
+            "...BBRBBBBBRB...", ".....YY..YY.....", "...KKKK..KKKK...", "..KKKKK..KKKKK..",
+            // 12: SpongeBob SquarePants (Wave)
+            "...YYYYYYYYYY...", "...YEYYYYYYEY...", "...YWKYYYYWKY...", "...YWKYYYYWKY...",
+            "...YYYYYYYYYY...", "...YYRRRRRRYY...", "...YYYYYYYYYY...", "...YEYYYYYYEYYY.",
+            "..YYYYYYYYYYYYY.", "..YYWWWWWWWWYY..", "....WWWRRWWW....", "...BBBBBBBBBB...",
+            "...BBRBBBBBRB...", ".....YY..YY.....", "...KKKK..KKKK...", "..KKKKK..KKKKK..",
 
-            // 14: Tom (Pull)
-            "...G.....G...", "..GG.....GG..", "..GGGGGGGGG..", "..GYYGYYGGG..",
-            "..GGWWKWWGG..", "...GWWWWW....", "....GGWGG....", "...GGGGGGG...",
-            "..G.GGWGG.G..", "...GGGGGGG...", "....GG.GG....", "....GG.GG....",
-            "...WW...WW...", "..WWW...WWW..",
-            // 14: Tom (Wave)
-            "...G.....G...", "..GG.....GG..", "..GGGGGGGGG..", "..GYYGYYGGG..",
-            "..GGWWKWWGG..", "...GWWWWW....", "....GGWGG.GG.", "...GGGGGGGG..",
-            "..G.GGWGG....", "...GGGGGGG...", "....GG.GG....", "....GG.GG....",
-            "...WW...WW...", "..WWW...WWW..",
+            // 13: Patrick Star (Pull)
+            ".......MM.......", "......MMMM......", ".....MMMMMM.....", ".....MKMMKM.....",
+            "....MMMMMMMM....", "....MMMRRMMM....", "...MMMMMMMMMM...", "..MMMMMMMMMMMM..",
+            ".MMMMMMMMMMMMMM.", "..MMMMMMMMMMMM..", "...EEEEEEEEEE...", "...EVEEVEEVEE...",
+            "....EEEEEEEE....", ".....MM..MM.....", "....MMM..MMM....", "................",
+            // 13: Patrick Star (Wave)
+            ".......MM.......", "......MMMM......", ".....MMMMMM.....", ".....MKMMKM.....",
+            "....MMMMMMMM....", "....MMMRRMMM....", "...MMMMMMMMMM.MM", "..MMMMMMMMMMMMM.",
+            ".MMMMMMMMMMMM...", "..MMMMMMMMMM....", "...EEEEEEEEEE...", "...EVEEVEEVEE...",
+            "....EEEEEEEE....", ".....MM..MM.....", "....MMM..MMM....", "................",
 
-            // 15: Jerry (Pull)
-            "..BB.....BB..", ".BBBB...BBBB.", ".BPBB.B.BBPB.", "..BBBBBBBBB..",
-            "...BBKBBKB...", "...BBPPPKP...", "....BBPPP....", "....BBBBB....",
-            "...BBBBBBB...", "..B.BBPBB.B..", "....BBBBB....", "....BB.BB....",
-            "...PP...PP...", "..PPP...PPP..",
-            // 15: Jerry (Wave)
-            "..BB.....BB..", ".BBBB...BBBB.", ".BPBB.B.BBPB.", "..BBBBBBBBB..",
-            "...BBKBBKB...", "...BBPPPKP...", "....BBPPP.BB.", "....BBBBBBB..",
-            "...BBBBBB....", "..B.BBPBB....", "....BBBBB....", "....BB.BB....",
-            "...PP...PP...", "..PPP...PPP..",
+            // 14: Totoro (Pull)
+            "...GG......GG...", "...GG......GG...", "..GGGGGGGGGGGG..", ".GGGGGGGGGGGGGG.",
+            ".GGWKGGGGGGWKGG.", ".GGGGGGKKGGGGGG.", "GGGGGGGGGGGGGGGG", "GGGGWWWWWWWWGGGG",
+            "GGGWWGWWWWGWWGGG", "GGGWWWWWWWWWWGGG", "GGGWWGWWWWGWWGGG", ".GGGWWWWWWWWGGG.",
+            "..GGGGGGGGGGGG..", "...GGGGGGGGGG...", "....GGG..GGG....", "................",
+            // 14: Totoro (Wave)
+            "...GG......GG...", "...GG......GG...", "..GGGGGGGGGGGG..", ".GGGGGGGGGGGGGG.",
+            ".GGWKGGGGGGWKGG.", ".GGGGGGKKGGGGGG.", "GGGGGGGGGGGGGGG.", "GGGGWWWWWWWWGGG.",
+            "GGGWWGWWWWGWWGGG", "GGGWWWWWWWWWWGG.", "GGGWWGWWWWGWWGGG", ".GGGWWWWWWWWGGG.",
+            "..GGGGGGGGGGGG..", "...GGGGGGGGGG...", "....GGG..GGG....", "................",
 
-            // 16: Bugs Bunny (Pull)
-            "....GG.GG....", "....GP.GP....", "....GG.GG....", "...GGGGGGG...",
-            "...GWKGWKG...", "...GWWKWWG...", "....GWWWW....", "....GGWGG....",
-            "...GGGGGGG...", "..W.GGWGG.W..", "....GGGGGGG..", "....GG.GG....",
-            "...WW...WW...", "..WWW...WWW..",
-            // 16: Bugs Bunny (Wave)
-            "....GG.GG....", "....GP.GP....", "....GG.GG....", "...GGGGGGG...",
-            "...GWKGWKG...", "...GWWKWWG...", "....GWWWW.WW.", "....GGWGGGG..",
-            "...GGGGGG....", "..W.GGWGG....", "....GGGGGGG..", "....GG.GG....",
-            "...WW...WW...", "..WWW...WWW..",
-
-            // 17: Tweety Bird (Pull)
-            ".....Y.Y.....", "....YYYYY....", "...YYYYYYY...", "...YKWYKWY...",
-            "...YYYYOYY...", "....YYYYY....", ".....YYY.....", "....YYYYY....",
-            "...Y.YYY.Y...", "....YYYYY....", ".....YYY.....", "....O...O....",
-            "...OO...OO...", "..OOO...OOO..",
-            // 17: Tweety Bird (Wave)
-            ".....Y.Y.....", "....YYYYY....", "...YYYYYYY...", "...YKWYKWY...",
-            "...YYYYOYY...", "....YYYYY....", ".....YYY..YY.", "....YYYYYYY..",
-            "...Y.YYY.....", "....YYYYY....", ".....YYY.....", "....O...O....",
-            "...OO...OO...", "..OOO...OOO..",
-            // 18: SpongeBob SquarePants (Pull)
-            "...YYYYYYY...", "...YEYYYEY...", "...YWKYWKY...", "...YYYYYYY...",
-            "...YYRWRYY...", "...YYYYYYY...", "..YYYYYYYYY..", "..YWWWWWWWY..",
-            "...BRWRWRB...", "...BBBBBBB...", "....YY.YY....", "....YY.YY....",
-            "...KK...KK...", "..KKK...KKK..",
-            // 18: SpongeBob SquarePants (Wave)
-            "...YYYYYYY...", "...YEYYYEY...", "...YWKYWKY...", "...YYYYYYY...",
-            "...YYRWRYY...", "...YYYYYYY...", "..YYYYYYYY.YY", "..YWWWWWWWY..",
-            "...BRWRWRB...", "...BBBBBBB...", "....YY.YY....", "....YY.YY....",
-            "...KK...KK...", "..KKK...KKK..",
-
-            // 19: Patrick Star (Pull)
-            "......M......", ".....MMM.....", "....MMMMM....", "....MKMKM....",
-            "...MMMMMMM...", "...MMMRMMM...", "..MMMMMMMMM..", ".M.MMMMMMM.M.",
-            "..MMMMMMMMM..", "...EEEEEEE...", "...EUEEEUE...", "...EE...EE...",
-            "...MM...MM...", "..MMM...MMM..",
-            // 19: Patrick Star (Wave)
-            "......M......", ".....MMM.....", "....MMMMM....", "....MKMKM....",
-            "...MMMMMMM...", "...MMMRMMM...", "..MMMMMMMM.MM", ".M.MMMMMMM...",
-            "..MMMMMMMMM..", "...EEEEEEE...", "...EUEEEUE...", "...EE...EE...",
-            "...MM...MM...", "..MMM...MMM..",
-
-            // 20: Scooby-Doo (Pull)
-            "...BB...BB...", "..BBBBBBBBB..", "..BBKBBBKBB..", "...BBBBKKK...",
-            "....BBBBB....", "....CCCCC....", "...CYYYYYC...", "..BBBBBBBBB..",
-            ".B.BBBBBBB.B.", "..BBBBBBBBB..", "...BB...BB...", "...BB...BB...",
-            "..BB.....BB..", ".BBB.....BBB.",
-            // 20: Scooby-Doo (Wave)
-            "...BB...BB...", "..BBBBBBBBB..", "..BBKBBBKBB..", "...BBBBKKK...",
-            "....BBBBB....", "....CCCCC.BB.", "...CYYYYYBB..", "..BBBBBBB....",
-            ".B.BBBBBBB...", "..BBBBBBBBB..", "...BB...BB...", "...BB...BB...",
-            "..BB.....BB..", ".BBB.....BBB.",
-
-            // 21: Garfield (Pull)
-            "...OO...OO...", "..OOOOOOOOO..", "..OWWKOOWWK..", "..OOOOOOOOO..",
-            "...OOPPPPO...", "....OOOOO....", "...OOOOOOO...", "..O.OKOKO.O..",
-            "...OOOOOOO...", "...OOOOOOO...", "....OO.OO....", "....OO.OO....",
-            "...OO...OO...", "..OOO...OOO..",
-            // 21: Garfield (Wave)
-            "...OO...OO...", "..OOOOOOOOO..", "..OWWKOOWWK..", "..OOOOOOOOO..",
-            "...OOPPPPO...", "....OOOOO.OO.", "...OOOOOOOO..", "..O.OKOKO....",
-            "...OOOOOOO...", "...OOOOOOO...", "....OO.OO....", "....OO.OO....",
-            "...OO...OO...", "..OOO...OOO..",
-
-            // 22: Totoro (Pull)
-            "...G.....G...", "..GG.....GG..", "..GGGGGGGGG..", "..GWKGGGWKG..",
-            "...GGGKGGG...", "..GGGGGGGGG..", ".GGGGGGGGGGG.", "G.GWWWWWWWG.G",
-            ".GWWGWWWGWWG.", ".GWWWWWWWWWG.", "..GGGGGGGGG..", "...GGGGGGG...",
-            "...GG...GG...", "..GGG...GGG..",
-            // 22: Totoro (Wave)
-            "...G.....G...", "..GG.....GG..", "..GGGGGGGGG..", "..GWKGGGWKG..",
-            "...GGGKGGG...", "..GGGGGGGGG..", ".GGGGGGGGGG.G", "G.GWWWWWWWG..",
-            ".GWWGWWWGWWG.", ".GWWWWWWWWWG.", "..GGGGGGGGG..", "...GGGGGGG...",
-            "...GG...GG...", "..GGG...GGG..",
-
-            // 23: Doraemon (Pull)
-            "....CCCCC....", "...CCCCCCC...", "..CCWWKWWKC..", "..CCWWWRWWC..",
-            "..CCWWWWWWC..", "...CWWWWWC...", "....RRRRR....", "...CCYYYCC...",
-            "..W.CWWWC.W..", "...CCWWWC....", "....CCCCC....", "....CC.CC....",
-            "...WW...WW...", "..WWW...WWW..",
-            // 23: Doraemon (Wave)
-            "....CCCCC....", "...CCCCCCC...", "..CCWWKWWKC..", "..CCWWWRWWC..",
-            "..CCWWWWWWC..", "...CWWWWWC...", "....RRRRR.WW.", "...CCYYYCCWW.",
-            "..W.CWWWC....", "...CCWWWC....", "....CCCCC....", "....CC.CC....",
-            "...WW...WW...", "..WWW...WWW.."
+            // 15: Doraemon (Pull)
+            ".....CCCCCC.....", "...CCCCCCCCCC...", "..CCWWWWWWWWCC..", "..CCWWKWWKWWCC..",
+            ".CCCWWWWRWWWCCC.", ".CCCWWWWWWWWCCC.", "..CCWWWWWWWWCC..", "...RRRRRRRRRR...",
+            "....CCCYYCCC....", "..WWCCCCCCCCWW..", "..WWCWWWWWWCWW..", "....CWWWWWWC....",
+            "....CCCCCCCC....", ".....CC..CC.....", "...WWWW..WWWW...", "..WWWWW..WWWWW..",
+            // 15: Doraemon (Wave)
+            ".....CCCCCC.....", "...CCCCCCCCCC...", "..CCWWWWWWWWCC..", "..CCWWKWWKWWCC..",
+            ".CCCWWWWRWWWCCC.", ".CCCWWWWWWWWCCC.", "..CCWWWWWWWWCC..", "...RRRRRRRRRRWW.",
+            "....CCCYYCCCWWW.", "..WWCCCCCCCCWW..", "....CWWWWWWC....", "....CWWWWWWC....",
+            "....CCCCCCCC....", ".....CC..CC.....", "...WWWW..WWWW...", "..WWWWW..WWWWW.."
         }};
 
-        int safe_id = (char_id >= 0 && char_id < 24) ? char_id : 0;
-        int base_idx = (safe_id * 2 + (waving ? 1 : 0)) * 14;
+        int safe_id = (char_id >= 0 && char_id < 16) ? char_id : 0;
+        int base_idx = (safe_id * 2 + (waving ? 1 : 0)) * 16;
         int bob_y = (step_frame % 2 == 1) ? -1 : 0;
 
         this->set_pen(0x02040A);
-        for (int r = 0; r < 14; r++) {
+        for (int r = 0; r < 16; r++) {
             const char *row_str = sprites.at(base_idx + r);
-            int y0 = (r * 24) / 14;
-            int y1 = ((r + 1) * 24) / 14;
-            for (int c = 0; c < 13; c++) {
+            for (int c = 0; c < 16; c++) {
                 if (*(row_str + c) == '.') continue;
-                int x0 = (c * 22) / 13;
-                int x1 = ((c + 1) * 22) / 13;
 
-                int dx_anim = (!waving && r >= 12) ? ((step_frame % 2 == 0) ? -1 : 1) : 0;
+                int dx_anim = (!waving && r >= 13) ? ((step_frame % 2 == 0) ? -1 : 1) : 0;
                 int dy_anim = bob_y;
-                if (safe_id == 0 && !waving && c <= 3 && r >= 3 && r <= 7) dy_anim += (step_frame % 2 == 0) ? -1 : 0;
-                if (waving && c >= 10 && r >= 6 && r <= 8) dy_anim += (step_frame % 2 == 0) ? -1 : 0;
+                if (safe_id == 0 && !waving && c <= 2 && r >= 4 && r <= 7) dy_anim += (step_frame % 2 == 0) ? -1 : 0;
+                if (waving && c >= 12 && r >= 7 && r <= 10) dy_anim += (step_frame % 2 == 0) ? -1 : 0;
 
-                for (int sy_off = y0 - 1; sy_off <= y1; sy_off++) {
-                    for (int sx_off = x0 - 1; sx_off <= x1; sx_off++) {
-                        int sx = px_left + sx_off + dx_anim;
-                        int sy = py_top + sy_off + dy_anim;
+                for (int oy = -1; oy <= 1; oy++) {
+                    for (int ox = -1; ox <= 1; ox++) {
+                        int sx = px_left + c + ox + dx_anim;
+                        int sy = py_top + r + oy + dy_anim;
                         if (sx >= (PANEL_W / 2) && sx < PANEL_W && sy >= 0 && sy < PANEL_H) {
                             this->set_pixel(Point(sx, sy));
                         }
@@ -1208,11 +1178,9 @@ private:
             }
         }
 
-        for (int r = 0; r < 14; r++) {
+        for (int r = 0; r < 16; r++) {
             const char *row_str = sprites.at(base_idx + r);
-            int y0 = (r * 24) / 14;
-            int y1 = ((r + 1) * 24) / 14;
-            for (int c = 0; c < 13; c++) {
+            for (int c = 0; c < 16; c++) {
                 char ch = *(row_str + c);
                 if (ch == '.') continue;
 
@@ -1221,35 +1189,31 @@ private:
                     case 'K': col = 0x111827; break;
                     case 'W': col = 0xFFFFFF; break;
                     case 'Y': col = 0xFFE600; break;
+                    case 'L': col = 0xFEF08A; break;
                     case 'R': col = 0xFF2E2E; break;
                     case 'B': col = 0xA14A0A; break;
                     case 'U': col = 0x2563EB; break;
+                    case 'N': col = 0x1E3A8A; break;
                     case 'O': col = 0xFF7A00; break;
                     case 'P': col = 0xFFC085; break;
-                    case 'G': col = 0xA8B8D0; break;
+                    case 'G': col = 0x94A3B8; break;
                     case 'M': col = 0xFF66B2; break;
                     case 'C': col = 0x29C5FF; break;
                     case 'E': col = 0x1ED760; break;
+                    case 'V': col = 0x9333EA; break;
                     default:  col = 0xFFE600; break;
                 }
 
-                int x0 = (c * 22) / 13;
-                int x1 = ((c + 1) * 22) / 13;
-
-                int dx_anim = (!waving && r >= 12) ? ((step_frame % 2 == 0) ? -1 : 1) : 0;
+                int dx_anim = (!waving && r >= 13) ? ((step_frame % 2 == 0) ? -1 : 1) : 0;
                 int dy_anim = bob_y;
-                if (safe_id == 0 && !waving && c <= 3 && r >= 3 && r <= 7) dy_anim += (step_frame % 2 == 0) ? -1 : 0;
-                if (waving && c >= 10 && r >= 6 && r <= 8) dy_anim += (step_frame % 2 == 0) ? -1 : 0;
+                if (safe_id == 0 && !waving && c <= 2 && r >= 4 && r <= 7) dy_anim += (step_frame % 2 == 0) ? -1 : 0;
+                if (waving && c >= 12 && r >= 7 && r <= 10) dy_anim += (step_frame % 2 == 0) ? -1 : 0;
 
-                this->set_pen(col);
-                for (int sy_off = y0; sy_off < y1; sy_off++) {
-                    for (int sx_off = x0; sx_off < x1; sx_off++) {
-                        int sx = px_left + sx_off + dx_anim;
-                        int sy = py_top + sy_off + dy_anim;
-                        if (sx >= (PANEL_W / 2) && sx < PANEL_W && sy >= 0 && sy < PANEL_H) {
-                            this->set_pixel(Point(sx, sy));
-                        }
-                    }
+                int sx = px_left + c + dx_anim;
+                int sy = py_top + r + dy_anim;
+                if (sx >= (PANEL_W / 2) && sx < PANEL_W && sy >= 0 && sy < PANEL_H) {
+                    this->set_pen(col);
+                    this->set_pixel(Point(sx, sy));
                 }
             }
         }
@@ -1378,7 +1342,7 @@ private:
             draw_drop(7, d3);
         }
     }
-    void draw_weather_panel() {
+        void draw_weather_panel() {
         this->set_pen(0);
         for (int y = 0; y < PANEL_H; y++) {
             for (int x = 0; x < (PANEL_W / 2); x++) {
@@ -1403,9 +1367,9 @@ private:
             weather_just_updated = false;
             if (weather_flair_frame == 0) {
                 if (use_cartoons) {
-                    int next_char = (int)((to_us_since_boot(get_absolute_time()) + rand()) % 24);
+                    int next_char = (int)((to_us_since_boot(get_absolute_time()) + rand()) % 16);
                     if (next_char == active_character) {
-                        next_char = (next_char + 1) % 24;
+                        next_char = (next_char + 1) % 16;
                     }
                     active_character = next_char;
                 }
@@ -1416,15 +1380,15 @@ private:
         int elapsed = (int)(anim_total_frames - weather_flair_frame);
         bool show_character = (use_cartoons && weather_flair_frame > 0);
         int content_shift_x = 0;
-        int character_x = (PANEL_W / 2) + 25;
-        int character_y = 23;
+        int character_x = (PANEL_W / 2) + 28;
+        int character_y = 28;
         bool character_waving = false;
 
         if (weather_flair_frame > 0) {
             if (use_cartoons) {
                 if (elapsed <= 195) {
                     content_shift_x = -36 + (elapsed * 36) / 195;
-                    character_x = (PANEL_W / 2) + 25 + content_shift_x;
+                    character_x = (PANEL_W / 2) + 28 + content_shift_x;
                     character_waving = false;
                 } else if (elapsed <= 300) {
                     content_shift_x = 0;
@@ -1432,8 +1396,8 @@ private:
                     character_waving = true;
                 } else {
                     content_shift_x = 0;
-                    character_x = (PANEL_W / 2) + 25 + ((elapsed - 300) * 24) / 60;
-                    character_y = 23 - (((elapsed - 300) / 7) % 2) * 2;
+                    character_x = (PANEL_W / 2) + 28 + ((elapsed - 300) * 20) / 60;
+                    character_y = 28 - (((elapsed - 300) / 7) % 2) * 2;
                     character_waving = false;
                 }
             } else {
@@ -1445,6 +1409,8 @@ private:
         }
 
         bool render_daily = (show_daily_forecast && daily_weather_valid);
+        bool use_f = is_fahrenheit_unit();
+        char unit_char = use_f ? 'F' : 'C';
 
         for (int i = 0; i < 4; i++) {
             int row_y = i * 12;
@@ -1468,47 +1434,70 @@ private:
                 );
                 draw_tiny_str(base_x + 0, row_y + 4, day_lbl, (i == 0) ? 0x38BDF8 : 0x94A3B8);
 
-                draw_weather_icon(base_x + 13, row_y + 2, forecast_4d.at(i).wmo_code, weather_flair_frame, i);
+                draw_weather_icon(base_x + 12, row_y + 2, forecast_4d.at(i).wmo_code, weather_flair_frame, i);
+
+                int disp_max = format_temp(forecast_4d.at(i).temp_max, use_f);
+                int disp_min = format_temp(forecast_4d.at(i).temp_min, use_f);
 
                 std::array<char, 6> max_str;
                 std::array<char, 6> min_str;
-                snprintf(max_str.data(), max_str.size(), "%d", forecast_4d.at(i).temp_max);
-                snprintf(min_str.data(), min_str.size(), "%d", forecast_4d.at(i).temp_min);
+                snprintf(max_str.data(), max_str.size(), "%d", disp_max);
+                snprintf(min_str.data(), min_str.size(), "%d", disp_min);
 
-                int max_w = (int)strlen(max_str.data()) * 4;
+                int max_len = (int)strlen(max_str.data());
+                int min_len = (int)strlen(min_str.data());
+                bool show_daily_unit = (i == 0 && (max_len + min_len) <= 4);
+
+                int max_w = max_len * 4;
                 int slash_w = 4;
-                int min_w = (int)strlen(min_str.data()) * 4 - 1;
-                int total_w = max_w + slash_w + min_w;
-                int temp_x = base_x + (PANEL_W / 2) - total_w - 3;
+                int min_w = min_len * 4 - (show_daily_unit ? 0 : 1);
+                int unit_w = show_daily_unit ? 3 : 0;
+                int total_w = max_w + slash_w + min_w + unit_w;
+                int temp_x = base_x + (PANEL_W / 2) - total_w - 1;
 
                 uint32_t max_col = (forecast_4d.at(i).temp_max >= 28) ? 0xFB923C : 0xFACC15;
                 draw_tiny_str(temp_x, row_y + 4, max_str.data(), max_col);
                 draw_tiny_str(temp_x + max_w, row_y + 4, "/", 0x64748B);
                 draw_tiny_str(temp_x + max_w + slash_w, row_y + 4, min_str.data(), 0x7DD3FC);
+
+                if (show_daily_unit) {
+                    draw_tiny_char(temp_x + max_w + slash_w + min_w, row_y + 4, unit_char, 0x94A3B8);
+                }
             } else {
                 std::array<char, 8> time_lbl;
                 snprintf(time_lbl.data(), time_lbl.size(), "%02dh", forecast_12h.at(i).hour);
                 draw_tiny_str(base_x + 0, row_y + 4, time_lbl.data(), (i == 0) ? 0xF8FAFC : 0x94A3B8);
 
-                draw_weather_icon(base_x + 13, row_y + 2, forecast_12h.at(i).wmo_code, weather_flair_frame, i);
+                draw_weather_icon(base_x + 12, row_y + 2, forecast_12h.at(i).wmo_code, weather_flair_frame, i);
+
+                int disp_temp = format_temp(forecast_12h.at(i).temp_c, use_f);
+                int rain_prob = forecast_12h.at(i).rain_prob;
 
                 std::array<char, 8> temp_str;
-                snprintf(temp_str.data(), temp_str.size(), "%d*", forecast_12h.at(i).temp_c);
+                bool is_wide_temp = (disp_temp >= 100 || disp_temp <= -10);
+                if (i == 0 && !is_wide_temp && rain_prob < 100) {
+                    snprintf(temp_str.data(), temp_str.size(), "%d*%c", disp_temp, unit_char);
+                } else if (is_wide_temp && rain_prob >= 100) {
+                    snprintf(temp_str.data(), temp_str.size(), "%d", disp_temp);
+                } else {
+                    snprintf(temp_str.data(), temp_str.size(), "%d*", disp_temp);
+                }
+
                 uint32_t temp_col = (forecast_12h.at(i).temp_c >= 28) ? 0xFB923C :
                                     (forecast_12h.at(i).temp_c <= 8)  ? 0x7DD3FC : 0xFACC15;
-                draw_tiny_str(base_x + 23, row_y + 4, temp_str.data(), temp_col);
+                draw_tiny_str(base_x + 22, row_y + 4, temp_str.data(), temp_col);
 
                 std::array<char, 8> rain_str;
-                snprintf(rain_str.data(), rain_str.size(), "%d%%", forecast_12h.at(i).rain_prob);
+                snprintf(rain_str.data(), rain_str.size(), "%d%%", rain_prob);
                 int str_px_w = (int)strlen(rain_str.data()) * 4 - 1;
-                int rain_x = base_x + (PANEL_W / 2) - str_px_w - 2;
-                uint32_t rain_col = (forecast_12h.at(i).rain_prob >= 50) ? 0x38BDF8 : 0x64748B;
+                int rain_x = base_x + (PANEL_W / 2) - str_px_w - 1;
+                uint32_t rain_col = (rain_prob >= 50) ? 0x38BDF8 : 0x64748B;
                 draw_tiny_str(rain_x, row_y + 4, rain_str.data(), rain_col);
             }
 
             if (show_character && elapsed <= 195) {
                 int rope_start_x = base_x + (PANEL_W / 2);
-                int rope_end_x = character_x + 4;
+                int rope_end_x = character_x + 3;
                 int rope_y = row_y + 6;
                 this->set_pen(0xD97706);
                 for (int rx = rope_start_x; rx <= rope_end_x; rx++) {
@@ -1527,6 +1516,7 @@ private:
             weather_flair_frame--;
         }
     }
+
     void draw_snoopy_walking_side(int px_left, int py_top, int step_frame) {
         static const std::array<const char*, 15> walk_sprite = {{
             "......WWWWW.......",
@@ -1607,6 +1597,7 @@ private:
             }
         }
     }
+
     void draw_snoopy_sleeping_top(int px_left, int py_top, uint32_t sleep_ticks) {
         static const std::array<const char*, 10> sleep_sprite = {{
             "................KK..",
@@ -1749,18 +1740,18 @@ private:
             snoopy_bedtime_active = false;
         }
     }
-public:
-    explicit AnalogClock()
+public:    
+explicit AnalogClock()
     {
-        centerX = (float)(W / 2);
-        centerY = (float)(H / 2);
-        l = std::min(W, H);
-        r = l * (0.95f / 2.0f);
+        centerX = 23.5f;
+        centerY = 23.5f;
+        l = 48;
+        r = 22.5f;
 
         for (auto i = 15; i < 75; i++)
         {
-            s.at(i - 15) = std::sin(i * da) * r;
-            c.at(i - 15) = std::cos(i * da) * r;
+            s.at(i - 15) = (float)(std::sin(i * da) * r);
+            c.at(i - 15) = (float)(std::cos(i * da) * r);
         }
 
         struct timespec ts = {0LL, 0L};
@@ -1781,6 +1772,77 @@ public:
                 this->set_pixel(Point(x, y)); 
             }
         }
+    }
+
+    void draw_micro_time(int x, int y, const char *str, uint32_t color) {
+        // Ultra-compact 3x4 digit glyphs (rows 0..3 encoded in bits 0..3)
+        static const std::array<std::array<uint8_t, 3>, 11> micro_digits = {{
+            {{0xF, 0x9, 0xF}}, // 0
+            {{0x0, 0xF, 0x0}}, // 1
+            {{0xD, 0xB, 0xB}}, // 2
+            {{0x9, 0xB, 0xF}}, // 3
+            {{0x7, 0x4, 0xF}}, // 4
+            {{0xB, 0xB, 0xD}}, // 5
+            {{0xF, 0xB, 0xD}}, // 6
+            {{0x1, 0x1, 0xF}}, // 7
+            {{0xF, 0xB, 0xF}}, // 8
+            {{0xB, 0xB, 0xF}}, // 9
+            {{0x4, 0x4, 0x4}}, // 10: -
+        }};
+
+        this->set_pen(color);
+        while (*str) {
+            char ch = *str++;
+            if (ch == ':') {
+                // 1px wide colon at rows 1 and 3
+                if (x >= 0 && x < 48) {
+                    this->set_pixel(Point(x, y + 1));
+                    this->set_pixel(Point(x, y + 3));
+                }
+                x += 2;
+                continue;
+            }
+            int idx = (ch >= '0' && ch <= '9') ? (ch - '0') : (ch == '-' ? 10 : -1);
+            if (idx >= 0) {
+                for (int col = 0; col < 3; col++) {
+                    uint8_t bits = micro_digits.at(idx).at(col);
+                    for (int row = 0; row < 4; row++) {
+                        if (bits & (1 << row)) {
+                            int px = x + col;
+                            int py = y + row;
+                            if (px >= 0 && px < 48 && py >= 0 && py < PANEL_H) {
+                                this->set_pixel(Point(px, py));
+                            }
+                        }
+                    }
+                }
+            }
+            x += 4;
+        }
+    }
+
+    void draw_sun_times_under_clock() {
+        // Subtle divider line at y = 41
+        this->set_pen(0x1E293B);
+        for (int x = 2; x < 46; x++) {
+            this->set_pixel(Point(x, 41));
+        }
+
+        // Left half (x = 1..22, y = 43..46): Sunrise up-arrow + HH:MM
+        this->set_pen(0xFACC15);
+        this->set_pixel(Point(2, 43));
+        this->set_pixel(Point(1, 44)); this->set_pixel(Point(2, 44)); this->set_pixel(Point(3, 44));
+        this->set_pixel(Point(2, 45));
+        this->set_pixel(Point(2, 46));
+        draw_micro_time(5, 43, sunrise_str.data(), sun_times_valid ? 0xFDE047 : 0x64748B);
+
+        // Right half (x = 25..46, y = 43..46): Sunset down-arrow + HH:MM
+        this->set_pen(0xF97316);
+        this->set_pixel(Point(26, 43));
+        this->set_pixel(Point(26, 44));
+        this->set_pixel(Point(25, 45)); this->set_pixel(Point(26, 45)); this->set_pixel(Point(27, 45));
+        this->set_pixel(Point(26, 46));
+        draw_micro_time(29, 43, sunset_str.data(), sun_times_valid ? 0xFB923C : 0x64748B);
     }
 
     void transition_right() {
@@ -1859,6 +1921,7 @@ public:
                                 r = r_old; g = g_old; b = b_old;
                             }
                             break;
+
                         case 5:
                             if ((hash_coor(x, y) % TOTAL_STEPS) < transition_step) {
                                 r = r_new; g = g_new; b = b_new;
@@ -1966,38 +2029,35 @@ public:
         if (second != previous_second)
         {
             previous_second = second;
-            this->set_pen(0);
-
             clear_left();
 
-            this->set_pen(clock_digits);
+            int localCenterX = (int)centerX;
+            int localCenterY = (int)centerY;
 
-            int shiftLeft = 26; 
-            int localCenterX = centerX - shiftLeft;
-
-            if constexpr (W > 32)
-            {   
-                this->text("12", Point(((W) / 2 - shiftLeft) - 8, H / 2 - r), false, 0.5f, 0.0, false);
-                this->text("3", Point(((W) / 2 - shiftLeft) + r - 8, H / 2 - 7), false, 0.5f, 0.0, false);
-                this->text("6", Point(((W) / 2 - shiftLeft) - 3, H / 2 + r - 13), false, 0.5f, 0.0, false);
-                this->text("9", Point(((W) / 2 - shiftLeft) - r + 4, H / 2 - 7), false, 0.5f, 0.0, false);
-            }
-
+            // 12 hour ticks around the shrunken dial (major ticks at 12, 3, 6, 9)
             for (auto i = 0; i < 12; i++)
             {
-                if constexpr (W > 32)
-                    if (i % 3 == 0)
-                        continue;
-                this->drawLine(c.at(i * 5) + localCenterX, s.at(i * 5) + centerY, c.at(i * 5) * 0.8f + localCenterX, s.at(i * 5) * 0.8f + centerY, main_ticks);
+                float inner_scale = (i % 3 == 0) ? 0.72f : 0.84f;
+                uint32_t tick_col = (i % 3 == 0) ? clock_digits : main_ticks;
+                this->drawLine(
+                    c.at(i * 5) + localCenterX,
+                    s.at(i * 5) + localCenterY,
+                    c.at(i * 5) * inner_scale + localCenterX,
+                    s.at(i * 5) * inner_scale + localCenterY,
+                    tick_col
+                );
             }
 
             int corrected_hour = hour * 5 + minute / 12;
-            this->drawLine(c.at(corrected_hour) * 0.1f + localCenterX + 1, s.at(corrected_hour) * 0.2f + centerY + 1, -c.at(corrected_hour) * 0.6f + localCenterX, -s.at(corrected_hour) * 0.6f + centerY, shadow_hand);
-            this->drawLine(c.at(corrected_hour) * 0.1f + localCenterX, s.at(corrected_hour) * 0.2f + centerY, -c.at(corrected_hour) * 0.6f + localCenterX, -s.at(corrected_hour) * 0.6f + centerY, hour_hand);
-            this->drawLine(c.at(minute) * 0.15f + localCenterX + 1, s.at(minute) * 0.2f + centerY + 1, -c.at(minute) * 0.85f + localCenterX, -s.at(minute) * 0.85f + centerY, shadow_hand);
-            this->drawLine(c.at(minute) * 0.15f + localCenterX, s.at(minute) * 0.2f + centerY, -c.at(minute) * 0.85f + localCenterX, -s.at(minute) * 0.85f + centerY, minute_hand);
-            this->drawLine(c.at(second) * 0.1f + localCenterX + 1, s.at(second) * 0.1f + centerY + 1, -c.at(second) * 0.85f + localCenterX, -s.at(second) * 0.85f + centerY, second_shadow_hand);
-            this->drawLine(c.at(second) * 0.1f + localCenterX, s.at(second) * 0.1f + centerY, -c.at(second) * 0.85f + localCenterX, -s.at(second) * 0.85f + centerY, second_hand);
+            this->drawLine(c.at(corrected_hour) * 0.1f + localCenterX + 1, s.at(corrected_hour) * 0.2f + localCenterY + 1, -c.at(corrected_hour) * 0.62f + localCenterX, -s.at(corrected_hour) * 0.62f + localCenterY, shadow_hand);
+            this->drawLine(c.at(corrected_hour) * 0.1f + localCenterX, s.at(corrected_hour) * 0.2f + localCenterY, -c.at(corrected_hour) * 0.62f + localCenterX, -s.at(corrected_hour) * 0.62f + localCenterY, hour_hand);
+
+            this->drawLine(c.at(minute) * 0.15f + localCenterX + 1, s.at(minute) * 0.2f + localCenterY + 1, -c.at(minute) * 0.88f + localCenterX, -s.at(minute) * 0.88f + localCenterY, shadow_hand);
+            this->drawLine(c.at(minute) * 0.15f + localCenterX, s.at(minute) * 0.2f + localCenterY, -c.at(minute) * 0.88f + localCenterX, -s.at(minute) * 0.88f + localCenterY, minute_hand);
+
+            this->drawLine(c.at(second) * 0.1f + localCenterX + 1, s.at(second) * 0.1f + localCenterY + 1, -c.at(second) * 0.90f + localCenterX, -s.at(second) * 0.90f + localCenterY, second_shadow_hand);
+            this->drawLine(c.at(second) * 0.1f + localCenterX, s.at(second) * 0.1f + localCenterY, -c.at(second) * 0.90f + localCenterX, -s.at(second) * 0.90f + localCenterY, second_hand);
+
         }
         transition_right();
     }
@@ -2069,9 +2129,7 @@ int main()
                     if (cur_hour != last_weather_hour && sec_in_hour >= 120) {
                         last_weather_hour = cur_hour;
                         printf("\n--- Hourly Weather Update at %02d:02 ---\n", cur_hour);
-                        if (is_all_zero) {
-                            fetch_weather();
-                        }
+                        fetch_weather();
                     }
                 }
             }
@@ -2079,7 +2137,7 @@ int main()
 
         if (time_reached(next_wifi_check_time)) {
             printf("\n--- 5-Minute Link Status Check ---\n");
-            int link_status = cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA);
+            int link_status = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
 
             if (link_status == CYW43_LINK_UP) {
                 printf("Status: Connected. Signal OK.\n");

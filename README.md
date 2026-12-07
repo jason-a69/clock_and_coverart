@@ -77,7 +77,23 @@ The Pi needs to know the IP address of the Pico2 W which you can get from your r
 
 Once the bmp (coverart) has been received, it is displayed on the right hand side of the screen leaving the clock on the left hand side. If the music is stopped, the right hand side goes blank.
 
-
+The characters
+1. Pikachu (black-tipped pointed ears, red cheeks, lightning tail)
+2. Hello Kitty (white cat head, red bow on right ear, yellow button nose, blue overalls)
+3. Mickey Mouse (round black ears, peach face, red shorts with two white buttons, yellow shoes)
+4. Minnie Mouse (pink polka-dot bow, eyelashes, pink dress, yellow shoes)
+5. Donald Duck (blue sailor cap, white feathers, orange bill & webbed feet, navy sailor shirt)
+6. Goofy (tall green hat, floppy black ears, tan muzzle, orange vest, blue pants)
+7. Winnie the Pooh (round yellow bear ears, red crop shirt, chubby belly)
+8. Stitch (large notched blue ears with pink inner ears, big black eyes, light-blue chest)
+9. Snoopy (white beagle profile, black floppy ear, black nose tip, red collar)
+10. Charlie Brown (round head with single curl, yellow shirt with black zig-zag stripe)
+11. Asterix (white-winged helmet, yellow braids & big mustache, black vest, red trousers)
+12. Bugs Bunny (tall gray ears with pink insides, white cheeks & buck teeth, carrot-orange accent)
+13. SpongeBob SquarePants (rectangular yellow sponge with green pores, white shirt, red tie, brown square pants)
+14. Patrick Star (pointed pink starfish head, green swim shorts with purple flowers)
+15. Totoro (pointed gray ears, wide white belly with gray chevron markings, whiskers)
+16. Doraemon (round blue robot cat head, white face & belly pouch, red collar with yellow bell)
 
 
 
